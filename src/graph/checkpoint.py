@@ -3,6 +3,8 @@
 
 import json
 import logging
+import os
+import sqlite3
 import uuid
 from datetime import datetime
 from typing import List, Optional, Tuple
@@ -38,7 +40,8 @@ class ChatStreamManager:
         Initialize the ChatStreamManager with database connections.
 
         Args:
-            db_uri: Database connection URI. Supports MongoDB (mongodb://) and PostgreSQL (postgresql://)
+            db_uri: Database connection URI. Supports MongoDB (mongodb://), PostgreSQL (postgresql://),
+                   and SQLite (sqlite:// or sqlite:///:memory: or file path)
                    If None, uses LANGGRAPH_CHECKPOINT_DB_URL env var or defaults to localhost
         """
         self.logger = logging.getLogger(__name__)
@@ -51,6 +54,7 @@ class ChatStreamManager:
         self.mongo_client = None
         self.mongo_db = None
         self.postgres_conn = None
+        self.sqlite_conn = None
 
         if self.checkpoint_saver:
             if self.db_uri.startswith("mongodb://"):
@@ -59,10 +63,15 @@ class ChatStreamManager:
                 "postgres://"
             ):
                 self._init_postgresql()
+            elif (
+                self.db_uri.startswith("sqlite://")
+                or not self.db_uri.startswith(("mongodb://", "postgresql://", "postgres://"))
+            ):
+                self._init_sqlite()
             else:
                 self.logger.warning(
                     f"Unsupported database URI scheme: {self.db_uri}. "
-                    "Supported schemes: mongodb://, postgresql://, postgres://"
+                    "Supported schemes: mongodb://, postgresql://, postgres://, sqlite://"
                 )
         else:
             self.logger.warning("Checkpoint saver is disabled")
@@ -100,7 +109,7 @@ class ChatStreamManager:
                     messages JSONB NOT NULL,
                     ts TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
                 );
-                
+
                 CREATE INDEX IF NOT EXISTS idx_chat_streams_thread_id ON chat_streams(thread_id);
                 CREATE INDEX IF NOT EXISTS idx_chat_streams_ts ON chat_streams(ts);
                 """
@@ -111,6 +120,57 @@ class ChatStreamManager:
             self.logger.error(f"Failed to create chat_streams table: {e}")
             if self.postgres_conn:
                 self.postgres_conn.rollback()
+
+    def _init_sqlite(self) -> None:
+        """Initialize SQLite connection and create table if needed."""
+        try:
+            # Parse SQLite URI
+            db_path = None
+            if self.db_uri.startswith("sqlite:///"):
+                db_path = self.db_uri[len("sqlite:///") :]
+            elif self.db_uri.startswith("sqlite://"):
+                db_path = self.db_uri[len("sqlite://") :]
+            else:
+                db_path = self.db_uri
+
+            # Handle in-memory database
+            if not db_path or db_path == ":memory:":
+                db_path = ":memory:"
+            else:
+                # Ensure directory exists
+                db_dir = os.path.dirname(db_path)
+                if db_dir and not os.path.exists(db_dir):
+                    os.makedirs(db_dir, exist_ok=True)
+
+            self.sqlite_conn = sqlite3.connect(db_path, check_same_thread=False)
+            self.sqlite_conn.row_factory = sqlite3.Row
+            self.logger.info(f"Successfully connected to SQLite database: {db_path}")
+            self._create_chat_streams_table_sqlite()
+        except Exception as e:
+            self.logger.error(f"Failed to connect to SQLite: {e}")
+
+    def _create_chat_streams_table_sqlite(self) -> None:
+        """Create the chat_streams table for SQLite if it doesn't exist."""
+        try:
+            cursor = self.sqlite_conn.cursor()
+            create_table_sql = """
+            CREATE TABLE IF NOT EXISTS chat_streams (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL UNIQUE,
+                messages TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_streams_thread_id ON chat_streams(thread_id);
+            CREATE INDEX IF NOT EXISTS idx_chat_streams_ts ON chat_streams(ts);
+            """
+            cursor.executescript(create_table_sql)
+            self.sqlite_conn.commit()
+            self.logger.info("SQLite chat streams table created/verified successfully")
+        except Exception as e:
+            self.logger.error(f"Failed to create SQLite chat_streams table: {e}")
+            if self.sqlite_conn:
+                self.sqlite_conn.rollback()
 
     def process_stream_message(
         self, thread_id: str, message: str, finish_reason: str
@@ -215,6 +275,8 @@ class ChatStreamManager:
                 success = self._persist_to_mongodb(thread_id, messages)
             elif self.postgres_conn is not None:
                 success = self._persist_to_postgresql(thread_id, messages)
+            elif self.sqlite_conn is not None:
+                success = self._persist_to_sqlite(thread_id, messages)
             else:
                 self.logger.warning("No database connection available")
                 return False
@@ -331,6 +393,61 @@ class ChatStreamManager:
                 self.postgres_conn.rollback()
             return False
 
+    def _persist_to_sqlite(self, thread_id: str, messages: List[str]) -> bool:
+        """Persist conversation to SQLite."""
+        try:
+            cursor = self.sqlite_conn.cursor()
+            # Check if conversation already exists
+            cursor.execute(
+                "SELECT id FROM chat_streams WHERE thread_id = ?", (thread_id,)
+            )
+            existing_record = cursor.fetchone()
+
+            current_timestamp = datetime.now().isoformat()
+            messages_json = json.dumps(messages)
+
+            if existing_record:
+                # Update existing conversation with new messages
+                cursor.execute(
+                    """
+                    UPDATE chat_streams 
+                    SET messages = ?, ts = ? 
+                    WHERE thread_id = ?
+                    """,
+                    (messages_json, current_timestamp, thread_id),
+                )
+                affected_rows = cursor.rowcount
+                self.sqlite_conn.commit()
+
+                self.logger.info(
+                    f"Updated conversation for thread {thread_id}: "
+                    f"{affected_rows} rows modified"
+                )
+                return affected_rows > 0
+            else:
+                # Create new conversation record
+                conversation_id = str(uuid.uuid4())
+                cursor.execute(
+                    """
+                    INSERT INTO chat_streams (id, thread_id, messages, ts) 
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (conversation_id, thread_id, messages_json, current_timestamp),
+                )
+                affected_rows = cursor.rowcount
+                self.sqlite_conn.commit()
+
+                self.logger.info(
+                    f"Created new conversation with ID: {conversation_id}"
+                )
+                return affected_rows > 0
+
+        except Exception as e:
+            self.logger.error(f"Error persisting to SQLite: {e}")
+            if self.sqlite_conn:
+                self.sqlite_conn.rollback()
+            return False
+
     def close(self) -> None:
         """Close database connections."""
         try:
@@ -346,6 +463,13 @@ class ChatStreamManager:
                 self.logger.info("PostgreSQL connection closed")
         except Exception as e:
             self.logger.error(f"Error closing PostgreSQL connection: {e}")
+
+        try:
+            if self.sqlite_conn is not None:
+                self.sqlite_conn.close()
+                self.logger.info("SQLite connection closed")
+        except Exception as e:
+            self.logger.error(f"Error closing SQLite connection: {e}")
 
     def __enter__(self):
         """Context manager entry."""

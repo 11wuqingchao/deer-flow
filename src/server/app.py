@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import sqlite3
 from typing import Annotated, Any, List, Optional, cast
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from fastapi.responses import Response, StreamingResponse
 from langchain_core.messages import AIMessageChunk, BaseMessage, ToolMessage
 from langgraph.checkpoint.mongodb import AsyncMongoDBSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 from psycopg.rows import dict_row
@@ -84,6 +86,10 @@ _pg_checkpointer: Optional[AsyncPostgresSaver] = None
 _mongo_client: Optional[Any] = None
 _mongo_checkpointer: Optional[AsyncMongoDBSaver] = None
 
+# Global SQLite connection (initialized at startup if configured)
+_sqlite_conn: Optional[Any] = None
+_sqlite_checkpointer: Optional[AsyncSqliteSaver] = None
+
 
 from contextlib import asynccontextmanager
 
@@ -105,83 +111,123 @@ async def lifespan(app):
         logger.warning(f"Could not register asyncio exception handler: {e}")
 
     # Initialize global connection pool based on configuration
-    checkpoint_saver = get_bool_env("LANGGRAPH_CHECKPOINT_SAVER", False)
-    checkpoint_url = get_str_env("LANGGRAPH_CHECKPOINT_DB_URL", "")
+        checkpoint_saver = get_bool_env("LANGGRAPH_CHECKPOINT_SAVER", False)
+        checkpoint_url = get_str_env("LANGGRAPH_CHECKPOINT_DB_URL", "")
 
-    if not checkpoint_saver or not checkpoint_url:
-        logger.info("Checkpoint saver not configured, skipping connection pool initialization")
-    else:
-        # Initialize PostgreSQL connection pool
-        if checkpoint_url.startswith("postgresql://"):
-            pool_min_size = get_int_env("PG_POOL_MIN_SIZE", 5)
-            pool_max_size = get_int_env("PG_POOL_MAX_SIZE", 20)
-            pool_timeout = get_int_env("PG_POOL_TIMEOUT", 60)
+        if not checkpoint_saver or not checkpoint_url:
+            logger.info("Checkpoint saver not configured, skipping connection pool initialization")
+        else:
+            # Initialize PostgreSQL connection pool
+            if checkpoint_url.startswith("postgresql://"):
+                pool_min_size = get_int_env("PG_POOL_MIN_SIZE", 5)
+                pool_max_size = get_int_env("PG_POOL_MAX_SIZE", 20)
+                pool_timeout = get_int_env("PG_POOL_TIMEOUT", 60)
 
-            connection_kwargs = {
-                "autocommit": True,
-                "prepare_threshold": 0,
-                "row_factory": dict_row,
-            }
-
-            logger.info(
-                f"Initializing global PostgreSQL connection pool: "
-                f"min_size={pool_min_size}, max_size={pool_max_size}, timeout={pool_timeout}s"
-            )
-
-            try:
-                _pg_pool = AsyncConnectionPool(
-                    checkpoint_url,
-                    kwargs=connection_kwargs,
-                    min_size=pool_min_size,
-                    max_size=pool_max_size,
-                    timeout=pool_timeout,
-                )
-                await _pg_pool.open()
-
-                _pg_checkpointer = AsyncPostgresSaver(_pg_pool)
-                await _pg_checkpointer.setup()
-
-                logger.info("Global PostgreSQL connection pool initialized successfully")
-            except Exception as e:
-                logger.error(f"Failed to initialize PostgreSQL connection pool: {e}")
-                _pg_pool = None
-                _pg_checkpointer = None
-                raise RuntimeError(
-                    "Checkpoint persistence is explicitly configured with PostgreSQL, "
-                    "but initialization failed. Application will not start."
-                ) from e
-
-        # Initialize MongoDB connection pool
-        elif checkpoint_url.startswith("mongodb://"):
-            try:
-                from motor.motor_asyncio import AsyncIOMotorClient
-
-                # MongoDB connection pool settings
-                mongo_max_pool_size = get_int_env("MONGO_MAX_POOL_SIZE", 20)
-                mongo_min_pool_size = get_int_env("MONGO_MIN_POOL_SIZE", 5)
+                connection_kwargs = {
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                }
 
                 logger.info(
-                    f"Initializing global MongoDB connection pool: "
-                    f"min_pool_size={mongo_min_pool_size}, max_pool_size={mongo_max_pool_size}"
+                    f"Initializing global PostgreSQL connection pool: "
+                    f"min_size={pool_min_size}, max_size={pool_max_size}, timeout={pool_timeout}s"
                 )
 
-                _mongo_client = AsyncIOMotorClient(
-                    checkpoint_url,
-                    maxPoolSize=mongo_max_pool_size,
-                    minPoolSize=mongo_min_pool_size,
-                )
+                try:
+                    _pg_pool = AsyncConnectionPool(
+                        checkpoint_url,
+                        kwargs=connection_kwargs,
+                        min_size=pool_min_size,
+                        max_size=pool_max_size,
+                        timeout=pool_timeout,
+                    )
+                    await _pg_pool.open()
 
-                # Create the MongoDB checkpointer using the global client
-                _mongo_checkpointer = AsyncMongoDBSaver(_mongo_client)
-                await _mongo_checkpointer.setup()
+                    _pg_checkpointer = AsyncPostgresSaver(_pg_pool)
+                    await _pg_checkpointer.setup()
 
-                logger.info("Global MongoDB connection pool initialized successfully")
-            except ImportError:
-                logger.error("motor package not installed. Please install it with: pip install motor")
-                raise RuntimeError("MongoDB checkpoint persistence is configured but the 'motor' package is not installed. Aborting startup.")
-            except Exception as e:
-                logger.error(f"Failed to initialize MongoDB connection pool: {e}")
-                raise RuntimeError(f"MongoDB checkpoint persistence is configured but could not be initialized: {e}")
+                    logger.info("Global PostgreSQL connection pool initialized successfully")
+                except Exception as e:
+                    logger.error(f"Failed to initialize PostgreSQL connection pool: {e}")
+                    _pg_pool = None
+                    _pg_checkpointer = None
+                    raise RuntimeError(
+                        "Checkpoint persistence is explicitly configured with PostgreSQL, "
+                        "but initialization failed. Application will not start."
+                    ) from e
+
+            # Initialize MongoDB connection pool
+            elif checkpoint_url.startswith("mongodb://"):
+                try:
+                    from motor.motor_asyncio import AsyncIOMotorClient
+
+                    # MongoDB connection pool settings
+                    mongo_max_pool_size = get_int_env("MONGO_MAX_POOL_SIZE", 20)
+                    mongo_min_pool_size = get_int_env("MONGO_MIN_POOL_SIZE", 5)
+
+                    logger.info(
+                        f"Initializing global MongoDB connection pool: "
+                        f"min_pool_size={mongo_min_pool_size}, max_pool_size={mongo_max_pool_size}"
+                    )
+
+                    _mongo_client = AsyncIOMotorClient(
+                        checkpoint_url,
+                        maxPoolSize=mongo_max_pool_size,
+                        minPoolSize=mongo_min_pool_size,
+                    )
+
+                    # Create the MongoDB checkpointer using the global client
+                    _mongo_checkpointer = AsyncMongoDBSaver(_mongo_client)
+                    await _mongo_checkpointer.setup()
+
+                    logger.info("Global MongoDB connection pool initialized successfully")
+                except ImportError:
+                    logger.error("motor package not installed. Please install it with: pip install motor")
+                    raise RuntimeError("MongoDB checkpoint persistence is configured but the 'motor' package is not installed. Aborting startup.")
+                except Exception as e:
+                    logger.error(f"Failed to initialize MongoDB connection pool: {e}")
+                    raise RuntimeError(f"MongoDB checkpoint persistence is configured but could not be initialized: {e}")
+
+            # Initialize SQLite connection
+            elif (
+                checkpoint_url.startswith("sqlite://")
+                or not checkpoint_url.startswith(("mongodb://", "postgresql://", "postgres://"))
+            ):
+                try:
+                    logger.info(f"Initializing global SQLite database: {checkpoint_url}")
+
+                    # Parse SQLite URI
+                    db_path = None
+                    if checkpoint_url.startswith("sqlite:///"):
+                        db_path = checkpoint_url[len("sqlite:///") :]
+                    elif checkpoint_url.startswith("sqlite://"):
+                        db_path = checkpoint_url[len("sqlite://") :]
+                    else:
+                        db_path = checkpoint_url
+
+                    # Handle in-memory database
+                    if not db_path or db_path == ":memory:":
+                        db_path = ":memory:"
+                    else:
+                        # Ensure directory exists
+                        db_dir = os.path.dirname(db_path)
+                        if db_dir and not os.path.exists(db_dir):
+                            os.makedirs(db_dir, exist_ok=True)
+
+                    # Create the SQLite checkpointer
+                    _sqlite_checkpointer = await AsyncSqliteSaver.from_conn_string(db_path)
+                    await _sqlite_checkpointer.setup()
+
+                    logger.info("Global SQLite database initialized successfully")
+                except Exception as e:
+                    logger.error(f"Failed to initialize SQLite database: {e}")
+                    _sqlite_conn = None
+                    _sqlite_checkpointer = None
+                    raise RuntimeError(
+                        "Checkpoint persistence is explicitly configured with SQLite, "
+                        "but initialization failed. Application will not start."
+                    ) from e
 
     # ========== YIELD - Application runs here ==========
     yield
